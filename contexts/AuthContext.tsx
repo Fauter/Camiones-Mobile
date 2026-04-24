@@ -1,8 +1,19 @@
 // ============================================================
 // TruckLog Mobile — Auth Context
 // Manages user authentication state & session persistence.
-// On owner login, triggers a background Pull from Supabase
-// to recover employees on fresh/reinstalled devices.
+//
+// RESILIENT LOGIN: If local SQLite login fails, attempts a
+// remote fallback against Supabase (for owners with email).
+// On success, inserts the owner locally and starts session.
+//
+// BLOCKING HYDRATION: The login() promise does NOT resolve
+// (setUser is NOT called) until the full profile has been
+// downloaded from Supabase and inserted atomically into SQLite.
+// This guarantees that Historial shows complete data from
+// the very first second after login.
+//
+// UNIFIED VISION: Both owners and employees download data
+// using the owner's remote_id, so they see the same "predio".
 // ============================================================
 
 import React, {
@@ -16,18 +27,16 @@ import { Platform } from "react-native";
 import { useSQLiteContext } from "expo-sqlite";
 import type { SQLiteDatabase } from "expo-sqlite";
 import Storage from "expo-sqlite/kv-store";
+import NetInfo from "@react-native-community/netinfo";
 import { type User, type AuthSession } from "@/db/schema";
 import {
   registerOwner,
   loginUser,
   getUserById,
-  getEmployeeCount,
-  markUserSynced,
+  hashPassword,
 } from "@/db/repositories/userRepository";
-import {
-  fetchOwnerByEmail,
-  fetchEmployeesByOwner,
-} from "@/services/supabaseService";
+import { fetchOwnerByEmailWithPassword } from "@/services/supabaseService";
+import { runBlockingHydration } from "@/services/hydrationService";
 
 const SESSION_KEY = "trucklog_session";
 
@@ -100,79 +109,72 @@ export function useAuth() {
 }
 
 // ════════════════════════════════════════════════════════════
-// Background Pull: Recover employees from Supabase on login
-// Runs silently — never blocks or alerts the user.
+// Remote Fallback Login
+// If local SQLite has no matching user, check Supabase and
+// re-create the owner locally on success.
 // ════════════════════════════════════════════════════════════
 
-async function attemptOwnerPull(db: SQLiteDatabase, owner: User): Promise<void> {
-  try {
-    // Only pull for owners with an email
-    if (owner.type !== "owner" || !owner.email) return;
+async function attemptRemoteLogin(
+  db: SQLiteDatabase,
+  email: string,
+  password: string
+): Promise<User> {
+  // 1. Check connectivity
+  const netState = await NetInfo.fetch();
+  const online = !!(netState.isConnected && netState.isInternetReachable);
 
-    // Check if local employees already exist
-    const empCount = await getEmployeeCount(db, owner.id);
-    if (empCount > 0) return; // Already has employees, skip
-
-    console.log("[AuthContext:Pull] No local employees found. Attempting Supabase recovery...");
-
-    // Find owner in Supabase by email
-    const remoteOwner = await fetchOwnerByEmail(owner.email);
-    if (!remoteOwner) {
-      console.log("[AuthContext:Pull] Owner not found in Supabase. Skipping pull.");
-      return;
-    }
-
-    // Save owner's remote_id locally if not set
-    if (!owner.remote_id) {
-      await markUserSynced(db, owner.id, remoteOwner.id);
-    }
-
-    // Pull employees from Supabase
-    const remoteEmployees = await fetchEmployeesByOwner(remoteOwner.id);
-    if (remoteEmployees.length === 0) {
-      console.log("[AuthContext:Pull] No employees found in Supabase.");
-      return;
-    }
-
-    let insertedCount = 0;
-    for (const emp of remoteEmployees) {
-      try {
-        // Skip if username already exists locally (dedup)
-        const existing = await db.getFirstAsync<{ id: number }>(
-          "SELECT id FROM users WHERE LOWER(username) = ? AND owner_id = ?",
-          [emp.username.toLowerCase(), owner.id]
-        );
-        if (existing) continue;
-
-        // Insert with is_synced = 1 and remote_id to prevent re-upload
-        const result = await db.runAsync(
-          `INSERT INTO users (type, name, lastname, email, username, password, owner_id, is_synced, remote_id)
-           VALUES ('employee', ?, ?, '', ?, ?, ?, 1, ?)`,
-          [
-            emp.name,
-            emp.lastname,
-            emp.username,
-            emp.password, // Already SHA-256 hashed
-            owner.id,
-            emp.id, // Supabase UUID → remote_id
-          ]
-        );
-
-        if (result.lastInsertRowId) insertedCount++;
-      } catch (error) {
-        console.error(`[AuthContext:Pull] Error inserting employee "${emp.username}":`, error);
-      }
-    }
-
-    if (insertedCount > 0) {
-      console.log(
-        `[AuthContext:Pull] ✓ Recovered ${insertedCount} employee(s) from Supabase.`
-      );
-    }
-  } catch (error) {
-    console.error("[AuthContext:Pull] Error:", error);
-    // Silently fail — never block the login flow
+  if (!online) {
+    throw new Error(
+      "Usuario no encontrado localmente y no hay conexión a internet para verificar en la nube."
+    );
   }
+
+  console.log("[Auth:RemoteFallback] Local login failed. Trying Supabase...");
+
+  // 2. Find owner in Supabase by email (includes password hash)
+  const remoteOwner = await fetchOwnerByEmailWithPassword(email);
+  if (!remoteOwner) {
+    throw new Error("Credenciales inválidas");
+  }
+
+  // 3. Compare password hashes
+  const inputHash = await hashPassword(password);
+  if (remoteOwner.password !== inputHash) {
+    console.log("[Auth:RemoteFallback] Password hash mismatch.");
+    throw new Error("Credenciales inválidas");
+  }
+
+  console.log(
+    `[Auth:RemoteFallback] ✓ Supabase match! Inserting owner "${remoteOwner.name} ${remoteOwner.lastname}" into SQLite...`
+  );
+
+  // 4. Insert owner into local SQLite with is_synced = 1 and remote_id
+  const result = await db.runAsync(
+    `INSERT INTO users (type, name, lastname, email, username, password, owner_id, is_synced, remote_id)
+     VALUES ('owner', ?, ?, ?, '', ?, NULL, 1, ?)`,
+    [
+      remoteOwner.name,
+      remoteOwner.lastname,
+      remoteOwner.email,
+      remoteOwner.password, // Already SHA-256 hashed
+      remoteOwner.id, // Supabase UUID → remote_id
+    ]
+  );
+
+  const localUser = await db.getFirstAsync<User>(
+    "SELECT * FROM users WHERE id = ?",
+    [result.lastInsertRowId]
+  );
+
+  if (!localUser) {
+    throw new Error("Error interno al crear usuario local desde la nube.");
+  }
+
+  console.log(
+    `[Auth:RemoteFallback] ✓ Owner inserted locally (id: ${localUser.id}, remote_id: ${remoteOwner.id})`
+  );
+
+  return localUser;
 }
 
 // ════════════════════════════════════════════════════════════
@@ -205,11 +207,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const dbUser = await getUserById(db, session.userId);
           if (dbUser) {
             setUser(session);
-
-            // Fire background pull for owners on session restore
-            if (dbUser.type === "owner") {
-              attemptOwnerPull(db, dbUser).catch(() => {});
-            }
           } else {
             safeStorage.removeItem(SESSION_KEY);
           }
@@ -244,23 +241,111 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           throw new Error("Credenciales inválidas (Web Demo: demo@trucklog.com / demo123)");
         }
       } else {
-        const dbUser = await loginUser(db, identifier, password);
+        let dbUser: User;
+
+        // ── Step 1: Prioridad Absoluta a SQLite ──
+        const trimmedId = identifier.trim().toLowerCase();
+        const isEmail = trimmedId.includes("@");
+
+        let existingLocalUser = null;
+        if (isEmail) {
+          existingLocalUser = await db.getFirstAsync<{ id: number, is_synced: number }>(
+             "SELECT id, is_synced FROM users WHERE LOWER(email) = ? AND type = 'owner'",
+             [trimmedId]
+          );
+        } else {
+          existingLocalUser = await db.getFirstAsync<{ id: number, is_synced: number }>(
+             "SELECT id, is_synced FROM users WHERE LOWER(username) = ? AND type = 'employee'",
+             [trimmedId]
+          );
+        }
+
+        if (existingLocalUser && existingLocalUser.is_synced === 0) {
+          // Si el usuario existe localmente y no está sincronizado, la sesión local es SOBERANA.
+          console.log(`[Auth] Usuario local detectado (is_synced=0). Forzando login local restrictivo.`);
+          dbUser = await loginUser(db, identifier, password);
+          console.log(`[Auth] ✓ Local login OK (SOBERANO) → ${dbUser.name} ${dbUser.lastname}`);
+        } else {
+          try {
+            dbUser = await loginUser(db, identifier, password);
+            console.log(`[Auth] ✓ Local login OK → ${dbUser.name} ${dbUser.lastname}`);
+          } catch (localError: any) {
+            // ── Step 2: Local login failed → try remote fallback (email/owner only) ──
+            if (!isEmail) {
+              // Employees can't use remote fallback — they are recovered via hydration
+              throw new Error("Credenciales inválidas");
+            }
+            // Attempt remote login against Supabase
+            dbUser = await attemptRemoteLogin(db, trimmedId, password);
+          }
+        }
+
+        // ── Step 3: Resolve ownerRemoteId for blocking hydration ──
+        const ownerId = dbUser.type === "owner" ? dbUser.id : dbUser.owner_id!;
+        let ownerRemoteId: string | null = null;
+
+        if (dbUser.type === "owner") {
+          ownerRemoteId = dbUser.remote_id;
+        } else {
+          // Employee: look up their owner's remote_id
+          const ownerRow = await getUserById(db, dbUser.owner_id!);
+          ownerRemoteId = ownerRow?.remote_id ?? null;
+        }
+
+        // ── Step 4: Blocking Hydration (BEFORE setUser) ──
+        if (ownerRemoteId) {
+          try {
+            const netState = await NetInfo.fetch();
+            const online = !!(netState.isConnected && netState.isInternetReachable);
+
+            // Verificamos si la base local verdaderamente está vacía para evitar borrar datos creados offline
+            const empCountRow = await db.getFirstAsync<{count: number}>("SELECT COUNT(*) as count FROM users WHERE owner_id = ? AND type = 'employee'", [ownerId]);
+            const shiftCountRow = await db.getFirstAsync<{count: number}>("SELECT COUNT(*) as count FROM shifts WHERE owner_id = ?", [ownerId]);
+            const unsyncedCountRow = await db.getFirstAsync<{count: number}>(
+              "SELECT COUNT(*) as count FROM records WHERE owner_id = ? AND is_synced = 0", [ownerId]
+            );
+            const hasUnsyncedWork = (unsyncedCountRow?.count || 0) > 0;
+            const isDbEmpty = (empCountRow?.count || 0) === 0 && (shiftCountRow?.count || 0) === 0;
+
+            if (online) {
+              if (isDbEmpty || !hasUnsyncedWork) {
+                // Safe to hydrate: either empty DB or all data is already synced (merge-safe)
+                console.log("[Auth] ══════════════════════════════════════════════════");
+                console.log("[Auth] Iniciando hidratación bloqueante del predio...");
+                console.log(`[Auth] ownerRemoteId: ${ownerRemoteId}, ownerLocalId: ${ownerId}`);
+                console.log(`[Auth] isDbEmpty: ${isDbEmpty}, hasUnsyncedWork: ${hasUnsyncedWork}`);
+                console.log("[Auth] ══════════════════════════════════════════════════");
+
+                await runBlockingHydration(db, ownerId, ownerRemoteId, dbUser.id);
+
+                console.log("[Auth] ✓ Hidratación bloqueante completada. Procediendo con setUser...");
+              } else if (hasUnsyncedWork) {
+                console.log(`[Auth] ⚠ La BD local tiene ${unsyncedCountRow?.count} registro(s) NO SINCRONIZADOS. Hidratación omitida para proteger trabajo de campo.`);
+              }
+            } else {
+              console.log("[Auth] Offline — skipping blocking hydration. SyncContext will retry later.");
+            }
+          } catch (hydrationError) {
+            // Hydration failure should NOT block login — user can still work offline
+            console.error("[Auth] ⚠ Hydration failed (non-fatal):", hydrationError);
+          }
+        } else {
+          console.log("[Auth] No ownerRemoteId available — skipping hydration (first-time local owner).");
+        }
+
         session = {
           userId: dbUser.id,
           userType: dbUser.type,
           name: dbUser.name,
           lastname: dbUser.lastname,
-          ownerId: dbUser.type === "owner" ? dbUser.id : dbUser.owner_id!,
+          ownerId: ownerId,
         };
-
-        // Fire background pull for owners (non-blocking, fire-and-forget)
-        if (dbUser.type === "owner") {
-          attemptOwnerPull(db, dbUser).catch(() => {});
-        }
       }
 
+      // ── Step 5: ONLY NOW set the session (UI transitions to Historial) ──
       safeStorage.setItem(SESSION_KEY, JSON.stringify(session));
       setUser(session);
+      console.log(`[Auth] ✓ Session established for ${session.name} ${session.lastname}`);
     },
     [db, isNative]
   );

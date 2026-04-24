@@ -45,8 +45,9 @@
     "extra": {
       "router": {},
       "eas": {
-        "projectId": "ade0d8a1-28a9-4208-8baf-b2660e3e3f4b"
+        "projectId": "63e17504-9c21-4372-9fce-5a61d28936ba"
       }
-    }
+    },
+    "owner": "fauter"
   }
 }

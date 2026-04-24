@@ -167,7 +167,8 @@ export default function TurnoScreen() {
     setIsSubmitting(true);
     try {
       const operatorName = `${user.name} ${user.lastname}`;
-      await createRecord(db, operatorName, user.ownerId, activeShift.id, form, "pending");
+      const now = new Date().toISOString();
+      await createRecord(db, operatorName, user.ownerId, activeShift.id, form, "pending", now);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setShowConfirmModal(false);
       setForm({ ...EMPTY_FORM });
@@ -311,7 +312,11 @@ export default function TurnoScreen() {
   ];
 
   return (
-    <View style={{ flex: 1, backgroundColor: isDark ? "#0F1419" : "#F8FAFC" }}>
+    <KeyboardAvoidingView 
+      behavior={Platform.OS === "ios" ? "padding" : "height"}
+      keyboardVerticalOffset={0}
+      style={{ flex: 1, backgroundColor: isDark ? "#0F1419" : "#F8FAFC" }}
+    >
       <StatusBar style={isDark ? "light" : "dark"} />
 
       {/* Toast */}
@@ -422,19 +427,14 @@ export default function TurnoScreen() {
       </SafeAreaView>
 
       {/* Scrollable Content */}
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        keyboardVerticalOffset={Platform.OS === "ios" ? 0 : 0}
+      <ScrollView
+        ref={scrollViewRef}
+        contentContainerStyle={{ flexGrow: 1, padding: 16, paddingBottom: 40 }}
         style={{ flex: 1, backgroundColor: isDark ? "#0F1419" : "#F8FAFC" }}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
       >
-        <ScrollView
-          ref={scrollViewRef}
-          contentContainerStyle={{ padding: 16, paddingBottom: 40 }}
-          style={{ backgroundColor: isDark ? "#0F1419" : "#F8FAFC" }}
-          showsVerticalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="interactive"
-        >
           {/* ── Form blocked overlay when no shift ── */}
           <View
             style={{ opacity: hasActiveShift ? 1 : 0.5 }}
@@ -551,11 +551,14 @@ export default function TurnoScreen() {
             </View>
           )}
         </ScrollView>
-      </KeyboardAvoidingView>
 
       {/* ═══ CONFIRMATION MODAL ═══ */}
       <Modal visible={showConfirmModal} animationType="slide" transparent onRequestClose={() => setShowConfirmModal(false)}>
-        <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.6)", justifyContent: "flex-end" }}>
+        <KeyboardAvoidingView 
+          behavior={Platform.OS === "ios" ? "padding" : "height"} 
+          keyboardVerticalOffset={0} 
+          style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.6)", justifyContent: "flex-end" }}
+        >
           <SafeAreaView
             edges={["bottom"]}
             style={{
@@ -639,12 +642,13 @@ export default function TurnoScreen() {
               </View>
             </View>
           </SafeAreaView>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* ═══ LIVE REPORT MODAL ═══ */}
       <Modal visible={showReportModal} animationType="slide" onRequestClose={() => setShowReportModal(false)}>
-        <SafeAreaView edges={["top", "bottom"]} style={{ flex: 1, backgroundColor: isDark ? "#0F1419" : "#F8FAFC" }}>
+        <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} keyboardVerticalOffset={0} style={{ flex: 1 }}>
+          <SafeAreaView edges={["top", "bottom"]} style={{ flex: 1, backgroundColor: isDark ? "#0F1419" : "#F8FAFC" }}>
           {/* ── Header ── */}
           <View style={{
             backgroundColor: isDark ? "#1A1F2E" : "#FFFFFF",
@@ -750,8 +754,9 @@ export default function TurnoScreen() {
             </ScrollView>
           )}
         </SafeAreaView>
+        </KeyboardAvoidingView>
       </Modal>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 

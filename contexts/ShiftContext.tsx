@@ -101,11 +101,13 @@ export function ShiftProvider({ children }: { children: React.ReactNode }) {
     setIsShiftLoading(true);
     try {
       const operatorName = `${user.name} ${user.lastname}`;
+      const now = new Date().toISOString();
       const shift = await dbStartShift(
         db,
         user.userId,
         operatorName,
-        user.ownerId
+        user.ownerId,
+        now
       );
       setActiveShift(shift);
       console.log(`[ShiftContext] ✓ Shift #${shift.id} started`);
@@ -125,7 +127,8 @@ export function ShiftProvider({ children }: { children: React.ReactNode }) {
 
     try {
       // 1. Close shift in DB (sets end_timestamp + status)
-      const closedShift = await dbCloseShift(db, activeShift.id);
+      const now = new Date().toISOString();
+      const closedShift = await dbCloseShift(db, activeShift.id, now);
 
       // 2. Get all records for this shift
       const records: TruckRecord[] = await getRecordsByShift(
@@ -135,7 +138,6 @@ export function ShiftProvider({ children }: { children: React.ReactNode }) {
 
       // 3. Attempt to send email report with Excel attachment
       let emailSent = false;
-      let shared = false;
       let targetEmail = "";
 
       if (records.length > 0) {
@@ -150,13 +152,12 @@ export function ShiftProvider({ children }: { children: React.ReactNode }) {
               user.ownerId
             );
             emailSent = result.emailSent;
-            shared = result.shared;
             targetEmail = result.targetEmail;
             console.log(
               `[ShiftContext] Shift #${closedShift.id} report: ${result.message}`
             );
 
-            if (!emailSent && !shared) {
+            if (!emailSent) {
               await markShiftPendingSend(db, closedShift.id);
               console.log(
                 `[ShiftContext] Shift #${closedShift.id} marked as pending_send`
@@ -186,11 +187,6 @@ export function ShiftProvider({ children }: { children: React.ReactNode }) {
         await alertAsync(
           "✓ Turno Finalizado",
           `El reporte fue enviado a ${targetEmail}.`
-        );
-      } else if (shared) {
-        await alertAsync(
-          "✓ Turno Finalizado",
-          "El reporte fue compartido manualmente."
         );
       } else if (records.length > 0) {
         await alertAsync(

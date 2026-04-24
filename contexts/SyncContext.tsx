@@ -2,7 +2,9 @@
 // TruckLog Mobile — Sync Engine (Integral)
 // Phase 1: Email sweep — send pending shift reports via Brevo
 // Phase 2: Cloud sweep — mirror data to Supabase (hierarchical)
-// Phase 3: Initial Pull — recover employees on fresh devices
+// Phase 3: Deep Hydration — DELEGATED to hydrationService.ts
+//          Runs as safety net if AuthContext couldn't hydrate
+//          (e.g., device was offline during login).
 //
 // All sync operations are silent, non-blocking, and crash-safe.
 //
@@ -39,6 +41,10 @@ import {
   getUserById,
   getEmployeeCount,
 } from "@/db/repositories/userRepository";
+import {
+  getUnsyncedSettings,
+  markSettingsSynced,
+} from "@/db/repositories/settingsRepository";
 
 // ── Services ──
 import { sendShiftReport } from "@/services/emailService";
@@ -46,10 +52,12 @@ import {
   pushUser,
   pushShift,
   pushRecord,
+  pushSettings,
+  patchRecordOwner,
   fetchOwnerByEmail,
-  fetchEmployeesByOwner,
   testSupabaseConnection,
 } from "@/services/supabaseService";
+import { runBlockingHydration } from "@/services/hydrationService";
 
 import type { Shift } from "@/db/schema";
 
@@ -89,16 +97,16 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   const syncLockRef = useRef(false);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const isOnlineRef = useRef(false);
-  const pullAttemptedRef = useRef(false);
+  const hydrationDoneRef = useRef(false);
 
   // Keep ref in sync with state (for interval callbacks)
   useEffect(() => {
     isOnlineRef.current = isOnline;
   }, [isOnline]);
 
-  // Reset pull flag when user changes
+  // Reset hydration flag when user changes
   useEffect(() => {
-    pullAttemptedRef.current = false;
+    hydrationDoneRef.current = false;
   }, [user?.userId]);
 
   // ════════════════════════════════════════════════════════
@@ -209,6 +217,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       console.log("[SyncEngine:Cloud] ✓ Supabase connection test PASSED.");
 
       // ── Phase 2a: Sync Users (owners first, then employees) ──
+      // ORDER BY type DESC puts 'owner' before 'employee' alphabetically
       const unsyncedUsers = await getUnsyncedUsers(db, user.ownerId);
       console.log(
         `[SyncEngine:Cloud] ── USERS ── Found ${unsyncedUsers.length} unsynced user(s) for ownerId=${user.ownerId}`
@@ -243,6 +252,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
               `[SyncEngine:Cloud] Employee #${u.id} → owner_remote_id: ${ownerRemoteId}`
             );
           } else if (u.type === "owner") {
+            if (!u.remote_id) {
+               console.log(`[SyncEngine:Cloud] [Sync:Critical] Pushing local-only owner to cloud first...`);
+            }
             console.log(
               `[SyncEngine:Cloud] Owner #${u.id} → will push with owner_remote_id: null`
             );
@@ -280,14 +292,21 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
           const operator = await getUserById(db, s.operator_id);
           const owner = await getUserById(db, user.ownerId);
 
+          if (!owner?.remote_id) {
+            console.log(`[SyncEngine:Cloud] ⏭ Skipping shift #${s.id} — parent owner lacks remote_id. Blocking rule enforced.`);
+            continue;
+          }
+
+          console.log(`[SyncEngine:Cloud] [Sync:Critical] Owner remote_id resolved. Updating child records...`);
+
           console.log(
-            `[SyncEngine:Cloud] Shift #${s.id} → operator_remote_id: ${operator?.remote_id}, owner_remote_id: ${owner?.remote_id}`
+            `[SyncEngine:Cloud] Shift #${s.id} → operator_remote_id: ${operator?.remote_id}, owner_remote_id: ${owner.remote_id}`
           );
 
           const remoteId = await pushShift(
             s,
             operator?.remote_id ?? null,
-            owner?.remote_id ?? null
+            owner.remote_id
           );
           if (remoteId) {
             await markShiftSynced(db, s.id, remoteId);
@@ -312,6 +331,12 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
           if (r.remote_id) {
             await markRecordSynced(db, r.id, r.remote_id);
             cloudCount++;
+
+            // Fire-and-forget: repair cloud owner_remote_id if missing
+            const ownerForRepair = await getUserById(db, user.ownerId);
+            if (ownerForRepair?.remote_id) {
+              patchRecordOwner(r.remote_id, ownerForRepair.remote_id).catch(() => {});
+            }
             continue;
           }
 
@@ -325,14 +350,61 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
             shiftRemoteId = shiftRow?.remote_id ?? null;
           }
 
-          const remoteId = await pushRecord(r, shiftRemoteId);
+          // Look up owner remote_id
+          const owner = await getUserById(db, user.ownerId);
+
+          if (!owner?.remote_id) {
+            console.log(`[SyncEngine:Cloud] ⏭ Skipping record #${r.id} — parent owner lacks remote_id. Blocking rule enforced.`);
+            continue;
+          }
+          if (r.shift_id && !shiftRemoteId) {
+            console.log(`[SyncEngine:Cloud] ⏭ Skipping record #${r.id} — parent shift #${r.shift_id} lacks remote_id. Blocking rule enforced.`);
+            continue;
+          }
+
+          const remoteId = await pushRecord(r, shiftRemoteId, owner.remote_id);
           if (remoteId) {
             await markRecordSynced(db, r.id, remoteId);
             cloudCount++;
+
+            // Fire-and-forget: ensure cloud record has owner_remote_id
+            patchRecordOwner(remoteId, owner.remote_id).catch(() => {});
           }
         } catch (error) {
           console.error(`[SyncEngine:Cloud] Error syncing record #${r.id}:`, error);
         }
+      }
+      // ── Phase 2d: Sync Settings ──
+      const unsyncedSettings = await getUnsyncedSettings(db, user.ownerId);
+      if (unsyncedSettings) {
+        console.log(
+          `[SyncEngine:Cloud] ── SETTINGS ── Found unsynced settings (report_email: ${unsyncedSettings.report_email})`
+        );
+
+        try {
+          // Resolve owner remote_id
+          const owner = await getUserById(db, user.ownerId);
+          const ownerRemoteId = owner?.remote_id;
+
+          if (ownerRemoteId) {
+            const remoteId = await pushSettings(unsyncedSettings, ownerRemoteId);
+            if (remoteId) {
+              await markSettingsSynced(db, user.ownerId, remoteId);
+              cloudCount++;
+              console.log(`[SyncEngine:Cloud] ✓ Settings synced → ${remoteId}`);
+            } else {
+              console.warn(`[SyncEngine:Cloud] ✗ Settings push returned null.`);
+            }
+          } else {
+            console.log(
+              `[SyncEngine:Cloud] ⏭ Skipping settings — owner not synced yet (no remote_id).`
+            );
+          }
+        } catch (error) {
+          console.error(`[SyncEngine:Cloud] Error syncing settings:`, error);
+        }
+      } else {
+        console.log(`[SyncEngine:Cloud] ── SETTINGS ── Already synced.`);
       }
     } catch (error) {
       console.error("[SyncEngine:Cloud] Sweep error:", error);
@@ -345,84 +417,51 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   }, [db, user, checkConnectivity]);
 
   // ════════════════════════════════════════════════════════
-  // PHASE 3: Initial Pull (one-time recovery for fresh devices)
-  // If an owner logs in and has 0 local employees, attempt
-  // to pull from Supabase using their email as the key.
+  // PHASE 3: Deep Hydration (safety net)
+  // Primary hydration happens in AuthContext during login.
+  // This is a fallback for cases where login happened offline
+  // and hydration couldn't run. Delegates to hydrationService.
   // ════════════════════════════════════════════════════════
 
-  const attemptInitialPull = useCallback(async () => {
-    if (!user || pullAttemptedRef.current) return;
-    pullAttemptedRef.current = true;
+  const runDeepHydration = useCallback(async () => {
+    if (!user || hydrationDoneRef.current) return;
+    hydrationDoneRef.current = true;
 
     try {
-      // Only owners trigger a pull
-      if (user.userType !== "owner") return;
-
-      // Check if local employees exist
+      // Check if local employees already exist → skip if populated
       const empCount = await getEmployeeCount(db, user.ownerId);
-      if (empCount > 0) return; // Already has employees, skip
+      if (empCount > 0) {
+        console.log(`[Hydration:SafetyNet] ${empCount} employee(s) found locally. Skipping.`);
+        return;
+      }
 
-      // Look up the owner in Supabase by their email
+      // Look up the owner row to get email and remote_id
       const ownerRow = await getUserById(db, user.ownerId);
-      if (!ownerRow || !ownerRow.email) return;
-
-      console.log("[SyncEngine:Pull] Fresh device detected. Attempting employee recovery...");
-
-      const remoteOwner = await fetchOwnerByEmail(ownerRow.email);
-      if (!remoteOwner) {
-        console.log("[SyncEngine:Pull] Owner not found in Supabase. Nothing to pull.");
+      if (!ownerRow || !ownerRow.email) {
+        console.log("[Hydration:SafetyNet] Owner row missing or no email. Skipping.");
         return;
       }
 
-      // Save owner's remote_id locally if not set
-      if (!ownerRow.remote_id) {
-        await markUserSynced(db, ownerRow.id, remoteOwner.id);
-      }
+      // ── Resolve owner's remote_id ──
+      let ownerRemoteId = ownerRow.remote_id;
 
-      // Pull employees
-      const remoteEmployees = await fetchEmployeesByOwner(remoteOwner.id);
-      if (remoteEmployees.length === 0) {
-        console.log("[SyncEngine:Pull] No employees found in Supabase.");
-        return;
-      }
-
-      let insertedCount = 0;
-      for (const emp of remoteEmployees) {
-        try {
-          // Check if this employee username already exists locally
-          const existing = await db.getFirstAsync<{ id: number }>(
-            "SELECT id FROM users WHERE LOWER(username) = ? AND owner_id = ?",
-            [emp.username.toLowerCase(), user.ownerId]
-          );
-          if (existing) continue; // Already exists locally
-
-          // Insert employee into local SQLite
-          const result = await db.runAsync(
-            `INSERT INTO users (type, name, lastname, email, username, password, owner_id, is_synced, remote_id)
-             VALUES ('employee', ?, ?, '', ?, ?, ?, 1, ?)`,
-            [
-              emp.name,
-              emp.lastname,
-              emp.username,
-              emp.password, // Already hashed
-              user.ownerId,
-              emp.id, // Supabase UUID as remote_id
-            ]
-          );
-
-          if (result.lastInsertRowId) insertedCount++;
-        } catch (error) {
-          console.error(`[SyncEngine:Pull] Error inserting employee "${emp.username}":`, error);
+      if (!ownerRemoteId) {
+        const remoteOwner = await fetchOwnerByEmail(ownerRow.email);
+        if (!remoteOwner) {
+          console.log("[Hydration:SafetyNet] Owner not found in Supabase. Nothing to hydrate.");
+          return;
         }
+        ownerRemoteId = remoteOwner.id;
+        await markUserSynced(db, ownerRow.id, ownerRemoteId);
+        console.log(`[Hydration:SafetyNet] Owner remote_id resolved → ${ownerRemoteId}`);
       }
 
-      if (insertedCount > 0) {
-        console.log(
-          `[SyncEngine:Pull] ✓ Recovered ${insertedCount} employee(s) from Supabase.`
-        );
-      }
+      // ── Delegate to the standalone hydration service ──
+      console.log("[Hydration:SafetyNet] AuthContext didn't hydrate (was offline?). Running now...");
+      await runBlockingHydration(db, user.ownerId, ownerRemoteId, user.userId);
+      console.log("[Hydration:SafetyNet] ✓ Safety-net hydration complete.");
     } catch (error) {
-      console.error("[SyncEngine:Pull] Error:", error);
+      console.error("[Hydration:SafetyNet] Fatal error:", error);
     }
   }, [db, user]);
 
@@ -453,9 +492,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       const online = await checkConnectivity();
       console.log(`[SyncEngine] Internet status: ${online ? "ONLINE ✓" : "OFFLINE ✗"}`);
 
-      // Initial pull (runs only once per session)
+      // Deep Hydration safety net (only runs if AuthContext didn't hydrate)
       if (online) {
-        await attemptInitialPull();
+        await runDeepHydration();
       }
 
       // Email sweep (needs internet)
@@ -475,7 +514,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       setIsSyncing(false);
       syncLockRef.current = false;
     }
-  }, [user, sweepPendingEmails, sweepCloud, attemptInitialPull, checkConnectivity]);
+  }, [user, sweepPendingEmails, sweepCloud, runDeepHydration, checkConnectivity]);
 
   // ── NetInfo listener: detect offline → online transitions ──
   useEffect(() => {

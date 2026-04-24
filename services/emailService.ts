@@ -15,7 +15,7 @@ import { generateExcelFile, shareExcelFile } from "@/services/exportService";
 // ── Brevo API Config ──
 const BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
 const BREVO_API_KEY =
-  process.env.EXPO_PUBLIC_SENDINBLUE_API_KEY || "";
+  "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";
 const BREVO_SENDER = {
   name: "TruckLog Reports",
   email: "reportessanlorenzo@gmail.com",
@@ -229,6 +229,6 @@ export async function trySendShiftReport(
     };
   }
 
-  // In the direct "try send" flow, allow sharing fallback
-  return await sendShiftReport(db, shift, records, ownerId, true);
+  // Direct Brevo only — no sharing fallback
+  return await sendShiftReport(db, shift, records, ownerId, false);
 }

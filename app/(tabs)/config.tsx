@@ -16,6 +16,7 @@ import { StatusBar } from "expo-status-bar";
 import { useSQLiteContext } from "expo-sqlite";
 import FontAwesome from "@expo/vector-icons/FontAwesome";
 import { useAuth } from "@/contexts/AuthContext";
+import { useSync } from "@/contexts/SyncContext";
 import { useTheme } from "@/contexts/ThemeContext";
 import { Card, SectionTitle, Divider, Button, Input } from "@/components/ui";
 import {
@@ -32,6 +33,7 @@ import { type User } from "@/db/schema";
 export default function ConfigScreen() {
   const db = useSQLiteContext();
   const { user } = useAuth();
+  const { syncNow } = useSync();
   const { isDark, theme, setTheme } = useTheme();
   const isOwner = user?.userType === "owner";
 
@@ -74,6 +76,8 @@ export default function ConfigScreen() {
       await updateReportEmail(db, user.ownerId, reportEmail);
       setEmailSaved(true);
       setTimeout(() => setEmailSaved(false), 2000);
+      // Fire-and-forget: push settings to Supabase immediately
+      syncNow().catch(() => {});
     } catch (error) {
       Alert.alert("Error", "No se pudo guardar el email");
     }
@@ -102,6 +106,8 @@ export default function ConfigScreen() {
       setNewEmployee({ name: "", lastname: "", username: "", password: "" });
       setShowAddEmployee(false);
       await loadData();
+      // Fire-and-forget: push employee to Supabase immediately
+      syncNow().catch(() => {});
       Alert.alert("✓ Empleado creado", "El operador ya puede iniciar sesión con su usuario");
     } catch (error: any) {
       Alert.alert("Error", error.message || "No se pudo crear el empleado");

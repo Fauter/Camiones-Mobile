@@ -54,6 +54,28 @@ export interface RemoteShift {
   record_count: number;
 }
 
+export interface RemoteRecord {
+  id: string;
+  local_id: number;
+  operator_name: string;
+  timestamp: string;
+  company: string;
+  transport: string;
+  plate: string;
+  driver_lastname: string;
+  container_type: string;
+  container_qty: number;
+  waste_type: string;
+  remito_no: string;
+  weight_in: number;
+  observations: string;
+  status: string;
+  owner_local_id: number;
+  owner_remote_id: string | null;
+  shift_local_id: number | null;
+  shift_remote_id: string | null;
+}
+
 // ════════════════════════════════════════════════════════════
 // CONNECTIVITY TEST
 // ════════════════════════════════════════════════════════════
@@ -245,7 +267,8 @@ export async function pushShift(
  */
 export async function pushRecord(
   record: TruckRecord,
-  shiftRemoteId: string | null
+  shiftRemoteId: string | null,
+  ownerRemoteId: string | null
 ): Promise<string | null> {
   const payload = {
     local_id: record.id,
@@ -263,6 +286,7 @@ export async function pushRecord(
     observations: record.observations,
     status: record.status,
     owner_local_id: record.owner_id,
+    owner_remote_id: ownerRemoteId,
     shift_local_id: record.shift_id,
     shift_remote_id: shiftRemoteId,
   };
@@ -438,5 +462,346 @@ export async function fetchShiftsByOwner(
     return [];
   } catch {
     return [];
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// DEEP HYDRATION — Full Profile Recovery
+// ════════════════════════════════════════════════════════════
+
+/**
+ * Fetch an owner from Supabase by email **including password hash**.
+ * Used for remote fallback login when SQLite has no local data.
+ * Returns the full owner row (with password) for credential validation.
+ */
+export async function fetchOwnerByEmailWithPassword(
+  email: string
+): Promise<RemoteUser | null> {
+  try {
+    const encoded = encodeURIComponent(email.toLowerCase().trim());
+    console.log(`[Supabase:Pull] fetchOwnerByEmailWithPassword → email: ${email}`);
+
+    const response = await fetch(
+      `${SUPABASE_URL}/rest/v1/users?email=eq.${encoded}&type=eq.owner&limit=1`,
+      {
+        method: "GET",
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+        },
+      }
+    );
+
+    if (response.ok) {
+      const data: RemoteUser[] = await response.json();
+      if (data.length > 0) {
+        console.log(`[Supabase:Pull] ✓ Found owner "${data[0].name} ${data[0].lastname}" (remote_id: ${data[0].id})`);
+        return data[0];
+      }
+      console.log(`[Supabase:Pull] ✗ No owner found with email: ${email}`);
+      return null;
+    }
+
+    console.warn(`[Supabase:Pull] fetchOwnerByEmailWithPassword failed (${response.status})`);
+    return null;
+  } catch (error) {
+    console.error("[Supabase:Pull] fetchOwnerByEmailWithPassword error:", error);
+    return null;
+  }
+}
+
+/** Settings row shape returned by Supabase */
+export interface RemoteSettings {
+  id: string;
+  owner_remote_id: string;
+  report_email: string;
+  theme: string;
+}
+
+/**
+ * Fetch settings for an owner from Supabase.
+ * Used during Deep Hydration to recover report_email and theme.
+ */
+export async function fetchSettingsByOwner(
+  ownerRemoteId: string
+): Promise<RemoteSettings | null> {
+  try {
+    console.log(`[Supabase:Pull] fetchSettingsByOwner → ownerRemoteId: ${ownerRemoteId}`);
+
+    const response = await fetch(
+      `${SUPABASE_URL}/rest/v1/settings?owner_remote_id=eq.${ownerRemoteId}&limit=1`,
+      {
+        method: "GET",
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+        },
+      }
+    );
+
+    if (response.ok) {
+      const data: RemoteSettings[] = await response.json();
+      if (data.length > 0) {
+        console.log(`[Supabase:Pull] ✓ Found settings (report_email: ${data[0].report_email})`);
+        return data[0];
+      }
+      console.log(`[Supabase:Pull] No settings found for owner ${ownerRemoteId}`);
+      return null;
+    }
+
+    console.warn(`[Supabase:Pull] fetchSettingsByOwner failed (${response.status})`);
+    return null;
+  } catch (error) {
+    console.error("[Supabase:Pull] fetchSettingsByOwner error:", error);
+    return null;
+  }
+}
+
+/**
+ * Get all records belonging to an owner from Supabase.
+ * Uses a dual strategy:
+ *   1. Direct filter by owner_remote_id
+ *   2. Fallback: if direct returns 0 and shiftRemoteIds are provided,
+ *      fetch records by shift_remote_id IN (...)
+ * This handles the case where records exist in the cloud with owner_remote_id: null.
+ */
+export async function fetchRecordsByOwner(
+  ownerRemoteId: string,
+  shiftRemoteIds?: string[]
+): Promise<RemoteRecord[]> {
+  try {
+    console.log(`[Supabase:Pull] fetchRecordsByOwner → ownerRemoteId: ${ownerRemoteId}`);
+
+    // ── Attempt 1: Direct filter by owner_remote_id ──
+    const response = await fetch(
+      `${SUPABASE_URL}/rest/v1/records?select=*&owner_remote_id=eq.${ownerRemoteId}&order=timestamp.desc&limit=500`,
+      {
+        method: "GET",
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+        },
+      }
+    );
+
+    if (response.ok) {
+      const directRecords: RemoteRecord[] = await response.json();
+      console.log(`[Supabase:Pull] Direct owner filter → ${directRecords.length} record(s)`);
+
+      if (directRecords.length > 0 || !shiftRemoteIds?.length) {
+        return directRecords;
+      }
+    } else {
+      console.warn(`[Supabase:Pull] Direct owner filter failed (${response.status})`);
+    }
+
+    // ── Attempt 2: Fallback by shift_remote_id IN (...) ──
+    if (shiftRemoteIds && shiftRemoteIds.length > 0) {
+      console.warn(
+        `[Supabase:Pull] owner_remote_id filter returned 0 records. Trying shift-based fallback (${shiftRemoteIds.length} shifts)...`
+      );
+      return await fetchRecordsByShifts(shiftRemoteIds);
+    }
+
+    return [];
+  } catch (error) {
+    console.error("[Supabase:Pull] fetchRecordsByOwner error:", error);
+    return [];
+  }
+}
+
+/**
+ * Fetch records by their parent shift UUIDs using PostgREST `in` operator.
+ * Used as fallback when owner_remote_id is null on cloud records.
+ * Processes in batches of 30 to avoid URL length limits.
+ */
+async function fetchRecordsByShifts(
+  shiftRemoteIds: string[]
+): Promise<RemoteRecord[]> {
+  const allRecords: RemoteRecord[] = [];
+  const BATCH_SIZE = 30;
+
+  try {
+    for (let i = 0; i < shiftRemoteIds.length; i += BATCH_SIZE) {
+      const batch = shiftRemoteIds.slice(i, i + BATCH_SIZE);
+      const quotedIds = batch.map(id => `"${id}"`).join(",");
+      const filter = `shift_remote_id=in.(${quotedIds})`;
+
+      const response = await fetch(
+        `${SUPABASE_URL}/rest/v1/records?select=*&${filter}&order=timestamp.desc&limit=500`,
+        {
+          method: "GET",
+          headers: {
+            apikey: SUPABASE_KEY,
+            Authorization: `Bearer ${SUPABASE_KEY}`,
+          },
+        }
+      );
+
+      if (response.ok) {
+        const batchRecords: RemoteRecord[] = await response.json();
+        allRecords.push(...batchRecords);
+        console.log(
+          `[Supabase:Pull] Shift-fallback batch ${Math.floor(i / BATCH_SIZE) + 1}: ${batchRecords.length} record(s)`
+        );
+      } else {
+        console.warn(`[Supabase:Pull] Shift-fallback batch failed (${response.status})`);
+      }
+    }
+
+    console.log(`[Supabase:Pull] ✓ Fetched ${allRecords.length} record(s) via shift fallback`);
+    return allRecords;
+  } catch (error) {
+    console.error("[Supabase:Pull] fetchRecordsByShifts error:", error);
+    return allRecords;
+  }
+}
+
+/** Full profile payload returned by fetchFullProfile */
+export interface FullProfile {
+  employees: RemoteUser[];
+  settings: RemoteSettings | null;
+  shifts: RemoteShift[];
+  records: RemoteRecord[];
+}
+
+/**
+ * Download the owner's full profile from Supabase.
+ * Used by Deep Hydration to restore employees, settings, shifts, and records.
+ *
+ * SEQUENCING: Shifts are fetched first (in parallel with employees/settings),
+ * then their IDs are passed to fetchRecordsByOwner for the shift-based fallback.
+ * This ensures records with owner_remote_id: null are still recoverable.
+ */
+export async function fetchFullProfile(
+  ownerRemoteId: string
+): Promise<FullProfile> {
+  console.log(`[Supabase:Pull] ── fetchFullProfile START (ownerRemoteId: ${ownerRemoteId}) ──`);
+
+  // Phase A: Fetch employees, settings, and shifts in parallel
+  const [employees, settings, shifts] = await Promise.all([
+    fetchEmployeesByOwner(ownerRemoteId),
+    fetchSettingsByOwner(ownerRemoteId),
+    fetchShiftsByOwner(ownerRemoteId),
+  ]);
+
+  // Phase B: Fetch records with shift-based fallback
+  const shiftRemoteIds = shifts.map(s => s.id);
+  const records = await fetchRecordsByOwner(ownerRemoteId, shiftRemoteIds);
+
+  console.log(
+    `[Supabase:Pull] ── fetchFullProfile DONE → ${employees.length} employees, ` +
+    `settings: ${settings ? "YES" : "NO"}, ${shifts.length} shifts, ${records.length} records ──`
+  );
+
+  return { employees, settings, shifts, records };
+}
+
+// ════════════════════════════════════════════════════════════
+// PUSH: Settings Mirroring
+// ════════════════════════════════════════════════════════════
+
+/**
+ * Push (or upsert) settings to Supabase.
+ * Uses `Prefer: resolution=merge-duplicates` so that if a row
+ * for this owner already exists, it updates instead of failing.
+ * @param settings       — local Settings row
+ * @param ownerRemoteId  — Supabase UUID of the owner
+ * @returns The Supabase UUID on success, null on failure.
+ */
+export async function pushSettings(
+  settings: { id: number; owner_id: number; report_email: string; theme: string },
+  ownerRemoteId: string
+): Promise<string | null> {
+  const payload = {
+    owner_local_id: settings.owner_id,
+    owner_remote_id: ownerRemoteId,
+    report_email: settings.report_email,
+    theme: settings.theme,
+  };
+
+  console.log(`[Supabase:DEBUG] ── pushSettings START ──`);
+  console.log(`[Supabase:DEBUG] owner_remote_id: ${ownerRemoteId}`);
+  console.log(`[Supabase:DEBUG] Payload:`, JSON.stringify(payload));
+
+  try {
+    const url = `${SUPABASE_URL}/rest/v1/settings`;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        ...buildHeaders(),
+        Prefer: "return=representation,resolution=merge-duplicates",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const responseText = await response.text();
+    console.log(`[Supabase:DEBUG] pushSettings response status: ${response.status}`);
+    console.log(`[Supabase:DEBUG] pushSettings response body: ${responseText}`);
+
+    if (response.status === 200 || response.status === 201) {
+      try {
+        const data = JSON.parse(responseText);
+        const remoteId =
+          Array.isArray(data) && data.length > 0 ? data[0].id : null;
+        if (remoteId) {
+          console.log(
+            `[Supabase] ✓ Settings pushed/updated → ${remoteId}`
+          );
+        }
+        return remoteId;
+      } catch (parseErr) {
+        console.error("[Supabase:DEBUG] Failed to parse settings response:", parseErr);
+        return null;
+      }
+    }
+
+    console.warn(
+      `[Supabase] ✗ pushSettings FAILED (${response.status}): ${responseText}`
+    );
+    return null;
+  } catch (error) {
+    console.error("[Supabase] pushSettings NETWORK ERROR:", error);
+    return null;
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+// CLOUD REPAIR: Patch orphan records with missing owner
+// ════════════════════════════════════════════════════════════
+
+/**
+ * Patch a single record in Supabase to assign its owner_remote_id.
+ * Used as fire-and-forget repair during sync sweeps to heal
+ * records that were pushed without an owner reference.
+ *
+ * @param recordRemoteId  — Supabase UUID of the record to patch
+ * @param ownerRemoteId   — Supabase UUID of the owner to assign
+ * @returns true on success, false on failure
+ */
+export async function patchRecordOwner(
+  recordRemoteId: string,
+  ownerRemoteId: string
+): Promise<boolean> {
+  try {
+    const response = await fetch(
+      `${SUPABASE_URL}/rest/v1/records?id=eq.${recordRemoteId}`,
+      {
+        method: "PATCH",
+        headers: buildHeaders(),
+        body: JSON.stringify({ owner_remote_id: ownerRemoteId }),
+      }
+    );
+
+    if (response.ok) {
+      console.log(`[Supabase:Repair] ✓ Patched record ${recordRemoteId} → owner ${ownerRemoteId}`);
+      return true;
+    }
+
+    console.warn(`[Supabase:Repair] ✗ Patch failed for record ${recordRemoteId} (${response.status})`);
+    return false;
+  } catch (error) {
+    console.error(`[Supabase:Repair] Patch error for record ${recordRemoteId}:`, error);
+    return false;
   }
 }

@@ -16,6 +16,7 @@ import {
   Platform,
   UIManager,
   Dimensions,
+  ActivityIndicator,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
@@ -67,6 +68,7 @@ export default function HistorialScreen() {
   // Load data whenever the tab gains focus
   useFocusEffect(
     useCallback(() => {
+      console.log("[Historial] Foco ganado. Reseteando acordeones...");
       loadData();
     }, [user])
   );
@@ -97,10 +99,17 @@ export default function HistorialScreen() {
         }
       }
 
+      // Safety sort: open shifts always first, then newest first
+      shiftsWithRecords.sort((a, b) => {
+        if (a.status === "open" && b.status !== "open") return -1;
+        if (a.status !== "open" && b.status === "open") return 1;
+        return new Date(b.start_timestamp).getTime() - new Date(a.start_timestamp).getTime();
+      });
+
       setShifts(shiftsWithRecords);
       setLegacyRecords(legacyData);
-      // Preserve existing expansions + auto-expand open shifts
-      setExpandedIds((prev) => new Set([...prev, ...openIds]));
+      // Solo expandir el turno en curso automáticamente, reseteará los estados visuales pasados
+      setExpandedIds(openIds);
     } catch (error) {
       console.error("Error loading historial:", error);
     }
@@ -169,7 +178,7 @@ export default function HistorialScreen() {
         return;
       }
 
-      const result = await sendShiftReport(db, shift, records, user.ownerId);
+      const result = await sendShiftReport(db, shift, records, user.ownerId, false);
 
       if (result.emailSent) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -365,7 +374,7 @@ export default function HistorialScreen() {
                 const isOpen = shift.status === "open";
                 const isExpanded = expandedIds.has(shift.id);
                 const records = shift.records || [];
-                const displayCount = shift.records ? shift.records.length : shift.record_count;
+                const displayCount = records.length > 0 ? records.length : shift.record_count;
 
                 return (
                   <View
@@ -491,7 +500,8 @@ export default function HistorialScreen() {
 
                         {/* Truck list */}
                         {shift.isLoading ? (
-                          <View style={{ paddingVertical: 16, alignItems: "center" }}>
+                          <View style={{ paddingVertical: 16, alignItems: "center", flexDirection: "row", justifyContent: "center", gap: 8 }}>
+                            <ActivityIndicator size="small" color="#3B82F6" />
                             <Text style={{ color: isDark ? "#64748B" : "#94A3B8", fontSize: 12 }}>Cargando...</Text>
                           </View>
                         ) : records.length > 0 ? (

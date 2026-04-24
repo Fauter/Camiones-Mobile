@@ -32,20 +32,23 @@ export async function createRecord(
   ownerId: number,
   shiftId: number,
   data: RecordFormData,
-  status: "pending" | "sent" = "pending"
+  status: "pending" | "sent" = "pending",
+  timestamp?: string
 ): Promise<TruckRecord> {
   let insertedId: number = 0;
+  const ts = timestamp ?? new Date().toISOString();
 
   await db.withTransactionAsync(async () => {
     // Step 1: Insert the record
     const result = await db.runAsync(
       `INSERT INTO records (
-        operator_name, company, transport, plate, driver_lastname,
+        operator_name, timestamp, company, transport, plate, driver_lastname,
         container_type, container_qty, waste_type, remito_no,
         weight_in, observations, status, owner_id, shift_id, is_synced
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
       [
         operatorName,
+        ts,
         data.company.trim(),
         data.transport.trim(),
         data.plate.trim().toUpperCase(),

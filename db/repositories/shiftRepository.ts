@@ -14,7 +14,8 @@ export async function startShift(
   db: SQLiteDatabase,
   operatorId: number,
   operatorName: string,
-  ownerId: number
+  ownerId: number,
+  startTimestamp: string
 ): Promise<Shift> {
   // Guard: prevent duplicate open shifts
   const existing = await db.getFirstAsync<Shift>(
@@ -27,9 +28,9 @@ export async function startShift(
   }
 
   const result = await db.runAsync(
-    `INSERT INTO shifts (operator_id, operator_name, owner_id, is_synced)
-     VALUES (?, ?, ?, 0)`,
-    [operatorId, operatorName, ownerId]
+    `INSERT INTO shifts (operator_id, operator_name, owner_id, start_timestamp, is_synced)
+     VALUES (?, ?, ?, ?, 0)`,
+    [operatorId, operatorName, ownerId, startTimestamp]
   );
 
   const shift = await db.getFirstAsync<Shift>(
@@ -46,14 +47,15 @@ export async function startShift(
  */
 export async function closeShift(
   db: SQLiteDatabase,
-  shiftId: number
+  shiftId: number,
+  endTimestamp: string
 ): Promise<Shift> {
   await db.runAsync(
     `UPDATE shifts
-     SET end_timestamp = datetime('now', 'localtime'),
+     SET end_timestamp = ?,
          status = 'closed'
      WHERE id = ?`,
-    [shiftId]
+    [endTimestamp, shiftId]
   );
 
   const shift = await db.getFirstAsync<Shift>(
@@ -104,8 +106,9 @@ export async function getActiveShift(
 }
 
 /**
- * Get all shifts for an owner, sorted by start_timestamp descending.
- * Includes open, closed, and pending_send shifts.
+ * Get all shifts for an owner.
+ * Open (active) shifts always appear first, then all others sorted
+ * by start_timestamp descending (newest first).
  */
 export async function getShiftsByOwner(
   db: SQLiteDatabase,
@@ -113,7 +116,12 @@ export async function getShiftsByOwner(
   limit: number = 100
 ): Promise<Shift[]> {
   return await db.getAllAsync<Shift>(
-    "SELECT * FROM shifts WHERE owner_id = ? ORDER BY start_timestamp DESC LIMIT ?",
+    `SELECT * FROM shifts
+     WHERE owner_id = ?
+     ORDER BY
+       CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC,
+       start_timestamp DESC
+     LIMIT ?`,
     [ownerId, limit]
   );
 }
